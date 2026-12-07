@@ -1,9 +1,9 @@
 #!/bin/sh
 # rules-for-ai.sh installs, updates, or removes rules-for-ai.
-# It supports Claude Code, Codex, and Cursor at user, project, or local scope.
+# It supports Claude Code, Codex, Cursor, and DSH at user, project, or local scope.
 #
 # Usage:
-#   ./rules-for-ai.sh <install|uninstall> <claude|codex|cursor> <user|project|local> [target-dir]
+#   ./rules-for-ai.sh <install|uninstall> <claude|codex|cursor|dsh> <user|project|local> [target-dir]
 #
 # Scopes:
 #   user     all projects on this machine
@@ -33,7 +33,7 @@ CURSOR_SUPPORT_FILES='resolve-locale.sh resolve-scoped-locale.sh session-start-c
 usage() {
     # An explicit help request writes to stdout and exits 0.
     # All other calls use the error path, stderr, and exit 1.
-    _u="usage: $0 <install|uninstall> <claude|codex|cursor> <user|project|local> [target-dir]"
+    _u="usage: $0 <install|uninstall> <claude|codex|cursor|dsh> <user|project|local> [target-dir]"
     if [ "${1:-}" = help ]; then
         printf '%s\n' "$_u"
         exit 0
@@ -66,7 +66,7 @@ SCOPE=$2
 TARGET=${3:-.}
 
 case "$PLATFORM" in
-    claude|codex|cursor) ;;
+    claude|codex|cursor|dsh) ;;
     *) usage ;;
 esac
 case "$SCOPE" in
@@ -110,7 +110,7 @@ fi
 resolve_target() {
     [ -d "$TARGET" ] || die "target directory not found: $TARGET"
     TARGET=$(CDPATH='' cd -- "$TARGET" && pwd)
-    [ "$TARGET" = "$ROOT" ] && die 'target is the rules-for-ai repo itself'
+    [ "$TARGET" -ef "$ROOT" ] && die 'target is the rules-for-ai repo itself'
     git -C "$TARGET" rev-parse --git-dir > /dev/null 2>&1 \
         || die "target is not a git repository: $TARGET"
 }
@@ -135,7 +135,9 @@ install_owned_rule() {
     rule=$1
     ownership_copy=$2
     mkdir -p "$(dirname -- "$rule")" "$(dirname -- "$ownership_copy")"
-    if [ ! -e "$rule" ]; then
+    if [ -L "$rule" ]; then
+        printf 'warning: keeping existing instruction link %s\n' "$rule" >&2
+    elif [ ! -e "$rule" ]; then
         cp "$ROOT/AGENTS.md" "$rule"
         cp "$ROOT/AGENTS.md" "$ownership_copy"
     elif [ -f "$ownership_copy" ] && cmp -s "$rule" "$ownership_copy"; then
@@ -147,12 +149,23 @@ install_owned_rule() {
     fi
 }
 
+# Existing symbolic links may be managed by dotfiles or a separate skill installer.
+can_manage_skill_copies() {
+    if [ -L "$1" ] || [ -L "$(dirname -- "$1")" ]; then
+        printf 'warning: keeping linked skill directory %s\n' "$1" >&2
+        return 1
+    fi
+    [ ! "$1" -ef "$ROOT/skills" ] || die 'skill destination is the rules-for-ai source directory'
+}
+
 install_skills() {
     destination=$1
+    can_manage_skill_copies "$destination" || return 0
     mkdir -p "$destination"
     for skill_dir in "$ROOT"/skills/*/; do
         skill=$(basename "$skill_dir")
         installed="$destination/$skill"
+        [ ! -L "$installed" ] || continue
         rm -rf "$installed"
         cp -R "${skill_dir%/}" "$installed"
     done
@@ -160,8 +173,10 @@ install_skills() {
 
 remove_skills() {
     destination=$1
+    can_manage_skill_copies "$destination" || return 0
     for skill_dir in "$ROOT"/skills/*/; do
         skill=$(basename "$skill_dir")
+        [ ! -L "$destination/$skill" ] || continue
         rm -rf "${destination:?}/$skill"
     done
 }
@@ -170,7 +185,9 @@ remove_owned_rule() {
     rule=$1
     ownership_copy=$2
     if [ -f "$ownership_copy" ]; then
-        if cmp -s "$rule" "$ownership_copy"; then
+        if [ -L "$rule" ]; then
+            printf 'warning: keeping existing instruction link %s\n' "$rule" >&2
+        elif cmp -s "$rule" "$ownership_copy"; then
             rm -f "$rule"
         elif [ -e "$rule" ]; then
             printf 'warning: %s was modified; the installer did not remove it\n' "$rule" >&2
@@ -187,40 +204,67 @@ codex_home() {
     fi
 }
 
-codex_user_skills() {
-    printf '%s/.agents/skills' "${HOME:?HOME is required for Codex user scope}"
+agents_home() {
+    printf '%s/.agents' "${HOME:?HOME is required for user scope}"
 }
 
-codex_managed_paths() {
+dsh_agents_home() {
+    case "${DSH_AGENTS_HOME:-}" in
+        \~) printf '%s' "${HOME:?HOME is required for DSH user scope}" ;;
+        \~/*|\~\\*) printf '%s/%s' "${HOME:?HOME is required for DSH user scope}" "${DSH_AGENTS_HOME#??}" ;;
+        *[![:space:]]*) printf '%s' "$DSH_AGENTS_HOME" ;;
+        *) agents_home ;;
+    esac
+}
+
+agent_managed_paths() {
     printf '.agents/rules-for-ai\n'
     for skill_dir in "$ROOT"/skills/*/; do
         printf '.agents/skills/%s\n' "$(basename "$skill_dir")"
     done
 }
 
-codex_user_install() {
-    home_dir=$(codex_home)
+agent_user() {
+    common_dir=$(agents_home)
+    codex_dir=$(codex_home)
+    dsh_dir=$(dsh_agents_home)
+    if [ "$PLATFORM" = dsh ]; then
+        home_dir=$dsh_dir
+        skills_home=$dsh_dir
+        peer_home=$codex_dir
+        peer_skills_home=$common_dir
+    else
+        home_dir=$codex_dir
+        skills_home=$common_dir
+        peer_home=$dsh_dir
+        peer_skills_home=$dsh_dir
+    fi
+    [ ! "$home_dir" -ef "$ROOT" ] || die 'user configuration directory is the rules-for-ai repo itself'
     support_dir="$home_dir/rules-for-ai"
-    install_owned_rule "$home_dir/AGENTS.md" "$support_dir/AGENTS.md"
-    cp "$ROOT/LOCALE.default.md" "$support_dir/LOCALE.default.md"
-    install_skills "$(codex_user_skills)"
-    # Earlier installers stored duplicate skills here for content comparison.
-    rm -rf "$support_dir/skills"
-    printf 'installed Codex rules and skills for this user -- restart Codex to load them\n'
+    skills_dir="$skills_home/skills"
+    if [ "$ACTION" = install ]; then
+        install_owned_rule "$home_dir/AGENTS.md" "$support_dir/AGENTS.md"
+        install_skills "$skills_dir"
+        # Earlier installers stored duplicate skills here for content comparison.
+        rm -rf "$support_dir/skills"
+        cp "$ROOT/LOCALE.default.md" "$support_dir/LOCALE.default.md"
+        printf 'installed %s rules and skills for this user -- restart %s to load them\n' "$client" "$client"
+    else
+        remove_owned_rule "$home_dir/AGENTS.md" "$support_dir/AGENTS.md"
+        # The other agent's support file records whether its installation needs these skills.
+        if [ "$skills_home" -ef "$peer_skills_home" ] && [ ! "$home_dir" -ef "$peer_home" ] \
+            && [ -f "$peer_home/rules-for-ai/LOCALE.default.md" ]; then
+            printf 'keeping shared skills for the other user installation\n'
+        else
+            remove_skills "$skills_dir"
+        fi
+        rm -rf "$support_dir"
+        rmdir "$skills_dir" "$skills_home" "$home_dir" 2> /dev/null || :
+        printf 'removed %s rules and skills for this user -- restart %s to unload them\n' "$client" "$client"
+    fi
 }
 
-codex_user_uninstall() {
-    home_dir=$(codex_home)
-    support_dir="$home_dir/rules-for-ai"
-    remove_owned_rule "$home_dir/AGENTS.md" "$support_dir/AGENTS.md"
-    skills_dir=$(codex_user_skills)
-    remove_skills "$skills_dir"
-    rm -rf "$support_dir"
-    rmdir "$skills_dir" "$(dirname -- "$skills_dir")" "$home_dir" 2> /dev/null || :
-    printf 'removed Codex rules and skills for this user -- restart Codex to unload them\n'
-}
-
-codex_project_install() {
+agent_project_install() {
     support_dir="$TARGET/.agents/rules-for-ai"
     install_owned_rule "$TARGET/AGENTS.md" "$support_dir/AGENTS.md"
     mkdir -p "$support_dir"
@@ -234,7 +278,7 @@ codex_project_install() {
         [ -f "$exclude" ] || : > "$exclude"
         {
             [ -f "$support_dir/AGENTS.md" ] && printf '/AGENTS.md\n'
-            codex_managed_paths
+            agent_managed_paths
         } | while IFS= read -r path; do
             tracked_path=${path#/}
             if git -C "$TARGET" ls-files --error-unmatch "$tracked_path" > /dev/null 2>&1; then
@@ -243,10 +287,10 @@ codex_project_install() {
             grep -qxF "$path" "$exclude" || printf '%s\n' "$path" >> "$exclude"
         done
     fi
-    printf 'installed Codex rules and skills into %s (%s scope)\n' "$TARGET" "$SCOPE"
+    printf 'installed %s rules and skills into %s (%s scope)\n' "$client" "$TARGET" "$SCOPE"
 }
 
-codex_project_uninstall() {
+agent_project_uninstall() {
     support_dir="$TARGET/.agents/rules-for-ai"
     had_ownership_copy=0
     [ -f "$support_dir/AGENTS.md" ] && had_ownership_copy=1
@@ -260,7 +304,7 @@ codex_project_uninstall() {
             kept=$(mktemp)
             {
                 [ "$had_ownership_copy" -eq 1 ] && printf '/AGENTS.md\n'
-                codex_managed_paths
+                agent_managed_paths
             } > "$patterns"
             grep -vxF -f "$patterns" "$exclude" > "$kept" || :
             mv "$kept" "$exclude"
@@ -268,7 +312,7 @@ codex_project_uninstall() {
         fi
     fi
     rmdir "$TARGET/.agents/skills" "$TARGET/.agents" 2> /dev/null || :
-    printf 'removed Codex rules and skills from %s (%s scope)\n' "$TARGET" "$SCOPE"
+    printf 'removed %s rules and skills from %s (%s scope)\n' "$client" "$TARGET" "$SCOPE"
 }
 
 # --- cells -----------------------------------------------------------------
@@ -478,12 +522,14 @@ case "$PLATFORM" in
         [ "$SCOPE" = user ] || resolve_target
         if [ "$ACTION" = install ]; then claude_install; else claude_uninstall; fi
         ;;
-    codex)
+    codex|dsh)
+        set -e
+        case "$PLATFORM" in codex) client=Codex ;; dsh) client=DSH ;; esac
         if [ "$SCOPE" = user ]; then
-            if [ "$ACTION" = install ]; then codex_user_install; else codex_user_uninstall; fi
+            agent_user
         else
             resolve_target
-            if [ "$ACTION" = install ]; then codex_project_install; else codex_project_uninstall; fi
+            if [ "$ACTION" = install ]; then agent_project_install; else agent_project_uninstall; fi
         fi
         ;;
     cursor)

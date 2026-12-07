@@ -1,10 +1,10 @@
 # Rules for AI
 
-Shared rules and skills for Claude Code, Codex, and Cursor.
+Shared rules and skills for Claude Code, Codex, Cursor, and DeepSeek Harness (DSH).
 
 ## Install
 
-Choose a platform (`claude`, `codex`, or `cursor`) and a scope:
+Choose a platform (`claude`, `codex`, `cursor`, or `dsh`) and a scope.
 
 | Scope | Use |
 | --- | --- |
@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/hashiiiii/rules-for-ai/main/rules-f
 From a checkout, use the installer directly:
 
 ```sh
-./rules-for-ai.sh <install|uninstall> <claude|codex|cursor> <user|project|local> [path/to/repo]
+./rules-for-ai.sh <install|uninstall> <claude|codex|cursor|dsh> <user|project|local> [path/to/repo]
 ```
 
 The path applies to `project` and `local`; it defaults to the current directory.  
@@ -31,11 +31,14 @@ Run the same install command to update. Use `uninstall` with the same platform a
 | Platform | Installation |
 | --- | --- |
 | Claude Code | Requires the `claude` CLI. Uses its plugin manager and scope settings. Teammates must trust the repository to load a project installation. |
-| Codex | Copies `AGENTS.md` and skills to `$CODEX_HOME` (default `~/.codex`) and `~/.agents/skills/` for user scope, or to the repository root and `.agents/skills/` for project and local scopes. Restart Codex afterward. |
+| Codex | For user scope, installs `AGENTS.md` in `$CODEX_HOME` (default `~/.codex`) and skills in `~/.agents/skills/`. For project and local scopes, uses the repository root and `.agents/skills/`. Restart Codex afterward. |
 | Cursor | Uses `~/.cursor/plugins/local/rules-for-ai/` for user scope or `.cursor/` for project and local scopes. Restart Cursor afterward. |
+| DSH | For user scope, installs `AGENTS.md` and `skills/` in `~/.agents/` or `$DSH_AGENTS_HOME` if set. Project and local scopes use the same files as Codex. |
 
-Codex keeps an existing or modified `AGENTS.md` and prints a path for manual merging.  
-Codex and Cursor replace bundled skills on installation and remove them on uninstallation, including local edits.  
+Codex and DSH share `~/.agents/skills/` by default, which the local Cursor editor also reads. Their user installers keep shared skills while either user installation still needs them.
+
+Codex and DSH keep user-managed or modified `AGENTS.md` files and preserve symbolic links to rules and skills. Codex, Cursor, and DSH replace bundled skill copies on install and remove them on uninstall, including local edits.
+
 Cursor keeps a modified or existing foreign `hooks.json` and prints the entries to add or remove manually.  
 If Cursor already imports this plugin from Claude Code, skip a second user installation.  
 Local scope cannot hide files already tracked by Git; use project scope for those files.
